@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>科研想法管理</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="logo">💡 科研想法管理</div>
+    <input id="searchInput" class="search" placeholder="🔍 搜索任务、笔记…" autocomplete="off">
+    <span id="syncBadge" class="sync">本地模式</span>
+    <span id="modeBadge" class="mode">编辑</span>
+  </header>
+  <nav class="tabs" id="tabs">
+    <button type="button" class="tab on" data-action="tab" data-view="cal">📅 日历</button>
+    <button type="button" class="tab" data-action="tab" data-view="today">🎯 今日</button>
+    <button type="button" class="tab" data-action="tab" data-view="projects">🗂 项目</button>
+    <button type="button" class="tab" data-action="tab" data-view="settings">⚙️ 设置</button>
+  </nav>
+  <div class="body">
+    <aside class="side" id="sideProjects"></aside>
+    <main class="main">
+      <section class="view on" id="view-cal"></section>
+      <section class="view" id="view-today"></section>
+      <section class="view" id="view-projects"></section>
+      <section class="view" id="view-settings"></section>
+    </main>
+  </div>
+</div>
+<div id="overlay" class="overlay"></div>
+<aside id="detailPanel" class="detail-panel"></aside>
+<div id="toast" class="toast"></div>
+<script src="logic.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
