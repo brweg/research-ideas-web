@@ -17,7 +17,7 @@ const S = {
   dirty: false, pending: 0, saving: false, pulling: false,
   online: navigator.onLine, currentView: 'cal',
   calCursor: null, currentProjectId: null, editingTaskId: null,
-  search: '', lastSyncAt: null, saveTimer: null, showDone: false
+  search: '', lastSyncAt: null, saveTimer: null, cacheTimer: null, showDone: false
 };
 
 function esc(s){ return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
@@ -27,12 +27,15 @@ function toast(msg, kind){
 }
 
 // ---------------- 数据访问 ----------------
+let _taskIndex = null; // { root, ver, map } 任务 id -> { p, t } 索引
+let _dataVer = 0;      // 数据版本号,每次改动 +1,用于失效索引
 function findTask(id){
-  for(let i=0;i<S.data.projects.length;i++){
-    const p = S.data.projects[i];
-    for(let j=0;j<p.tasks.length;j++){ if(p.tasks[j].id === id) return { p: p, t: p.tasks[j] }; }
+  if(!_taskIndex || _taskIndex.root !== S.data || _taskIndex.ver !== _dataVer){
+    const map = new Map();
+    S.data.projects.forEach(function(p){ p.tasks.forEach(function(t){ map.set(t.id, { p: p, t: t }); }); });
+    _taskIndex = { root: S.data, ver: _dataVer, map: map };
   }
-  return null;
+  return _taskIndex.map.get(id) || null;
 }
 function findProject(id){ return S.data.projects.find(function(p){ return p.id === id; }) || null; }
 function activeTasks(){ // 非 done 任务
@@ -57,11 +60,15 @@ function normalize(j){
 }
 
 // ---------------- 本地缓存 ----------------
-function saveCache(){ try { LS.set(K.cache, JSON.stringify({ data: S.data, at: Date.now() })); } catch(e){} }
+function saveCache(){ try { LS.set(K.cache, JSON.stringify({ data: S.data, at: Date.now(), sha: S.sha, branch: S.branch, dirty: S.dirty })); } catch(e){} }
+function scheduleCache(){
+  clearTimeout(S.cacheTimer);
+  S.cacheTimer = setTimeout(saveCache, 500);
+}
 function loadCache(){
   try {
     const c = JSON.parse(LS.get(K.cache) || 'null');
-    if(c && c.data) S.data = normalize(c.data);
+    if(c && c.data){ S.data = normalize(c.data); S.sha = c.sha || null; S.branch = c.branch || null; S.dirty = c.dirty === true; }
   } catch(e){}
 }
 
@@ -115,13 +122,15 @@ async function putFileJson(json, sha, msg){
 // ---------------- 同步引擎 ----------------
 function markChanged(){
   if(S.mode === 'view') return;
-  S.pending++; S.dirty = true; saveCache(); updateSyncBadge();
+  _dataVer++;
+  S.pending++; S.dirty = true; scheduleCache(); updateSyncBadge();
   if(S.mode === 'github'){ clearTimeout(S.saveTimer); S.saveTimer = setTimeout(pushSave, 2000); }
 }
 async function pushSave(){
-  if(S.saving || S.mode !== 'github' || !S.token) return;
+  if(S.saving || S.pulling || S.mode !== 'github' || !S.token) return;
   S.saving = true; updateSyncBadge();
   const msg = '自动保存 · ' + L.fmtTime(Date.now());
+  const pendingAtStart = S.pending; // 只结算本次保存前的改动,保存期间新产生的改动保留为待同步
   try {
     let newSha = null;
     try {
@@ -134,7 +143,9 @@ async function pushSave(){
       } else { throw err; }
     }
     if(newSha) S.sha = newSha;
-    S.pending = 0; S.dirty = false; S.lastSyncAt = Date.now(); saveCache();
+    S.pending = Math.max(0, S.pending - pendingAtStart);
+    S.dirty = S.pending > 0;
+    S.lastSyncAt = Date.now(); saveCache();
   } catch(err){
     if(err && err.code === 'net'){ S.online = false; }
     else if(err && err.code !== 'rate'){ toast('保存失败:' + err.message, 'err'); }
@@ -145,12 +156,14 @@ async function pushSave(){
   S.saving = false; updateSyncBadge();
 }
 async function pullFromGithub(){
-  if(!S.token || S.pulling) return;
+  if(!S.token || S.pulling || S.saving) return;
+  if(S.dirty){ pushSave(); return; } // 本地还有未上传的改动:先推本地,避免被远程旧数据覆盖
   S.pulling = true; updateSyncBadge();
   try {
     await repoInfo();
     const r = await getFileJson(null);
-    S.data = normalize(r.json); S.sha = r.sha; S.lastSyncAt = Date.now(); saveCache(); renderAll();
+    if(S.dirty){ pushSave(); } // 拉取期间用户又改了:不覆盖,改推本地
+    else { S.data = normalize(r.json); S.sha = r.sha; S.lastSyncAt = Date.now(); saveCache(); renderAll(); }
   } catch(err){
     if(err && err.code === 404){ await tryMigrateFromRepo(); }
     else if(err && err.code === 'net'){ S.online = false; }
@@ -216,11 +229,16 @@ function switchView(name){
   document.querySelectorAll('.view').forEach(function(v){ v.classList.toggle('on', v.id === 'view-' + name); });
   renderCurrentView();
 }
+let _lastView = null;
 function renderCurrentView(){
+  const main = document.querySelector('.main');
+  const top = (main && _lastView === S.currentView) ? main.scrollTop : 0;
+  _lastView = S.currentView;
   if(S.currentView === 'cal') renderCal();
   else if(S.currentView === 'today') renderToday();
   else if(S.currentView === 'projects') renderProjects();
   else if(S.currentView === 'settings') renderSettings();
+  if(main) main.scrollTop = top;
 }
 function matchesSearch(t){
   if(!S.search) return true;
@@ -284,9 +302,10 @@ function renderCal(){
       if(t.deadline){ (byD[t.deadline] = byD[t.deadline] || []).push({ p: p, t: t }); }
     });
   });
-  const overdue = activeTasks().filter(function(x){ const d = L.daysUntil(x.t.deadline); return d !== null && d < 0; });
-  const soon = activeTasks().filter(function(x){ const d = L.daysUntil(x.t.deadline); return d !== null && d >= 0 && d <= 3; });
-  const noDl = activeTasks().filter(function(x){ return !x.t.deadline; });
+  const act = activeTasks();
+  const overdue = act.filter(function(x){ const d = L.daysUntil(x.t.deadline); return d !== null && d < 0; });
+  const soon = act.filter(function(x){ const d = L.daysUntil(x.t.deadline); return d !== null && d >= 0 && d <= 3; });
+  const noDl = act.filter(function(x){ return !x.t.deadline; });
 
   let h = '<div class="h1">📅 日历 <button type="button" class="btn ghost sm" data-action="cal-prev">←</button>' +
     '<b>' + y + '年' + (m + 1) + '月</b>' +
@@ -428,10 +447,34 @@ function closeDetail(){
   $('detailPanel').classList.remove('on'); $('overlay').classList.remove('on');
   S.editingTaskId = null;
 }
+let _detailTask = null;
+function captureFocus(container){
+  const ae = document.activeElement;
+  if(!ae || !container.contains(ae)) return null;
+  const path = ae.getAttribute('data-input') || ae.getAttribute('data-sel') || ae.id;
+  if(!path) return null;
+  const kind = ae.getAttribute('data-input') ? 'input' : (ae.getAttribute('data-sel') ? 'sel' : 'id');
+  return { path: path, kind: kind };
+}
+function restoreFocus(tok){
+  if(!tok) return;
+  try {
+    let el = null;
+    if(tok.kind === 'id') el = document.getElementById(tok.path);
+    else if(tok.kind === 'sel') el = document.querySelector('[data-sel="' + tok.path + '"]');
+    else el = document.querySelector('[data-input="' + tok.path + '"]');
+    if(el && el.focus) el.focus();
+  } catch(e){}
+}
 function renderDetail(){
   const el = $('detailPanel');
   const f = findTask(S.editingTaskId);
   if(!f){ el.innerHTML = ''; return; }
+  const sameTask = _detailTask === S.editingTaskId;
+  const body = el.querySelector('.dp-body');
+  const top = (body && sameTask) ? body.scrollTop : 0;
+  const focusTok = sameTask ? captureFocus(el) : null;
+  _detailTask = S.editingTaskId;
   const t = f.t, p = f.p;
   const score = L.score(t), prog = L.progress(t), est = L.totalEstimate(t);
   const estTxt = est ? (est / 60).toFixed(1) + 'h' : '—';
@@ -482,6 +525,9 @@ function renderDetail(){
       : '') +
     '<button type="button" class="btn ghost" data-action="close-detail">关闭</button></div>';
   el.innerHTML = h;
+  const body2 = el.querySelector('.dp-body');
+  if(body2) body2.scrollTop = top;
+  if(focusTok) restoreFocus(focusTok);
 }
 // ---------------- 弹窗 ----------------
 function openModal(title, body, actions){
@@ -654,6 +700,7 @@ function enableGithub(){
   if(!token){ toast('请粘贴编辑令牌', 'err'); return; }
   LS.set(K.editToken, token); LS.set(K.owner, owner); LS.set(K.repo, repo);
   S.token = token; S.owner = owner; S.repo = repo; S.mode = 'github'; S.branch = null; S.sha = null;
+  S.dirty = false; S.pending = 0; // 已自动备份本地数据,首次启用先采用远程最新
   downloadData();
   toast('已启用,正在拉取最新数据…(已自动下载一份本地备份)', 'ok');
   pullFromGithub(); renderAll();
@@ -920,6 +967,7 @@ function init(){
   window.addEventListener('focus', function(){ if(S.mode === 'github' || S.mode === 'view') pullFromGithub(); });
   window.addEventListener('online', function(){ S.online = true; updateSyncBadge(); if(S.mode === 'github'){ if(S.dirty) pushSave(); pullFromGithub(); } });
   window.addEventListener('offline', function(){ S.online = false; updateSyncBadge(); });
+  window.addEventListener('beforeunload', function(){ clearTimeout(S.cacheTimer); saveCache(); });
   setInterval(function(){
     if(S.mode === 'github'){
       if(S.dirty && S.online && !S.saving) pushSave();
